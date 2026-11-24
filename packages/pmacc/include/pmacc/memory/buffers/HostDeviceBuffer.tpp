@@ -96,20 +96,17 @@ namespace pmacc
     } // namespace detail
 
     template<typename T_Type, unsigned T_dim>
-    HostDeviceBuffer<T_Type, T_dim>::HostDeviceBuffer(DataSpace<T_dim> const& size, bool sizeOnDevice)
+    HostDeviceBuffer<T_Type, T_dim>::HostDeviceBuffer(DataSpace<T_dim> const& size)
     {
         hostBuffer = std::make_unique<HostBuffer<T_Type, T_dim>>(size);
-        deviceBuffer = std::make_unique<DeviceBuffer<T_Type, T_dim>>(size, sizeOnDevice);
+        deviceBuffer = std::make_unique<DeviceBuffer<T_Type, T_dim>>(size);
     }
 
     template<typename T_Type, unsigned T_dim>
-    HostDeviceBuffer<T_Type, T_dim>::HostDeviceBuffer(
-        DBuffer& otherDeviceBuffer,
-        DataSpace<T_dim> const& size,
-        bool sizeOnDevice)
+    HostDeviceBuffer<T_Type, T_dim>::HostDeviceBuffer(DBuffer& otherDeviceBuffer, DataSpace<T_dim> const& size)
     {
         hostBuffer = std::make_unique<HostBuffer<T_Type, T_dim>>(size);
-        deviceBuffer = std::make_unique<DeviceBufferType>(otherDeviceBuffer, size, DataSpace<T_dim>(), sizeOnDevice);
+        deviceBuffer = std::make_unique<DeviceBufferType>(otherDeviceBuffer, size, DataSpace<T_dim>());
     }
 
     template<typename T_Type, unsigned T_dim>
@@ -118,11 +115,10 @@ namespace pmacc
         DataSpace<T_dim> const& offsetHost,
         DBuffer& otherDeviceBuffer,
         DataSpace<T_dim> const& offsetDevice,
-        GridLayout<T_dim> const size,
-        bool sizeOnDevice)
+        GridLayout<T_dim> const size)
     {
         hostBuffer = std::make_unique<HostBufferType>(otherHostBuffer, size, offsetHost);
-        deviceBuffer = std::make_unique<DeviceBufferType>(otherDeviceBuffer, size, offsetDevice, sizeOnDevice);
+        deviceBuffer = std::make_unique<DeviceBufferType>(otherDeviceBuffer, size, offsetDevice);
     }
 
     template<typename T_Type, unsigned T_dim>
@@ -140,15 +136,7 @@ namespace pmacc
     template<typename T_Type, unsigned T_dim>
     auto HostDeviceBuffer<T_Type, T_dim>::hostToDevice()
     {
-        auto deviceSize = deviceBuffer->currentSizeBufferDevice;
-        return detail::copyBuffer<T_dim>(
-            *deviceBuffer,
-            *hostBuffer,
-            [deviceSize = std::move(deviceSize)](auto& nativeQueue, auto const& hostSize) mutable
-            {
-                if(deviceSize)
-                    ::alpaka::onHost::memcpy(nativeQueue, *deviceSize, hostSize, MemSpace<DIM1>(1).toAlpakaMemVec());
-            });
+        return detail::copyBuffer<T_dim>(*deviceBuffer, *hostBuffer, [](auto&, auto const&) {});
     }
 
     template<typename T_Type, unsigned T_dim>

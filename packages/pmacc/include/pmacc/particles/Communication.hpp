@@ -84,15 +84,12 @@ namespace pmacc::particles
         return caravan::repeatUntil(
             [&particles, exchange, retries = size_t{0u}, lastSize = size_t{0u}]() mutable
             {
-                auto const maxSize
-                    = particles.getParticlesBuffer().getSendExchangeStack(exchange).getMaxParticlesCount();
+                auto const maxSize = particles.getParticlesBuffer().getSendExchangeStack(exchange).maxPayloadCount();
                 return particles.copyGuardToExchange(exchange)
                        | caravan::letValue(
                            [&particles, exchange, maxSize, &lastSize]
                            {
-                               lastSize = particles.getParticlesBuffer()
-                                              .getSendExchangeStack(exchange)
-                                              .getDeviceParticlesCurrentSize();
+                               lastSize = particles.getParticlesBuffer().getSendExchangeStack(exchange).payloadCount();
                                PMACC_ASSERT(lastSize <= maxSize);
                                return particles.getParticlesBuffer().sendParticles(exchange);
                            })
@@ -124,7 +121,7 @@ namespace pmacc::particles
             [&particles, exchange]
             {
                 auto const maxSize
-                    = particles.getParticlesBuffer().getReceiveExchangeStack(exchange).getMaxParticlesCount();
+                    = particles.getParticlesBuffer().getReceiveExchangeStack(exchange).maxPayloadCount();
                 return particles.getParticlesBuffer().receiveParticles(exchange)
                        | caravan::letValue(
                            [&particles, exchange, maxSize]
@@ -136,8 +133,8 @@ namespace pmacc::particles
                                 * size. The payload size still decides whether another chunk
                                 * must be received.
                                 */
-                               auto const payloadCount = stack.getHostParticlesCurrentSize();
-                               auto const indexCount = stack.getHostCurrentSize();
+                               auto const payloadCount = stack.payloadCount();
+                               auto const indexCount = stack.indexCount();
                                PMACC_ASSERT(payloadCount <= maxSize);
                                return detail::InsertNonEmptySender<T_Particles>{particles, exchange, indexCount}
                                       | caravan::then([payloadCount, maxSize]
@@ -146,7 +143,11 @@ namespace pmacc::particles
             });
     }
 
-    /** Eager runtime-sized adapter for all particle exchange directions. */
+    /** Eager runtime-sized adapter for all particle exchange directions.
+     *
+     * In-flight operations borrow @p particles and its exchange buffers and counters.
+     * The caller must keep @p particles alive until the returned event completes.
+     */
     template<typename T_Particles>
     [[nodiscard]] caravan::Event spawnCommunication(
         caravan::ControlContext& context,

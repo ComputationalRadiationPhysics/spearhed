@@ -50,17 +50,15 @@ namespace pmacc
          * Constructor that creates the buffers with the given size
          *
          * @param size DataSpace representing buffer size
-         * @param sizeOnDevice if true, allocate device-side size storage. Initialize it explicitly, for example by
-         *        starting hostToDevice(), before device use.
          */
-        HostDeviceBuffer(DataSpace<T_dim> const& size, bool sizeOnDevice = false);
+        HostDeviceBuffer(DataSpace<T_dim> const& size);
 
         /**
          * Constructor that reuses the given device buffer instead of creating an own one.
          * Sizes should match. If size is smaller than the buffer size, then only the part near the origin is used.
          * Passing a size bigger than the buffer is undefined.
          */
-        HostDeviceBuffer(DBuffer& otherDeviceBuffer, DataSpace<T_dim> const& size, bool sizeOnDevice = false);
+        HostDeviceBuffer(DBuffer& otherDeviceBuffer, DataSpace<T_dim> const& size);
 
         /**
          * Constructor that reuses the given buffers instead of creating own ones.
@@ -72,8 +70,7 @@ namespace pmacc
             DataSpace<T_dim> const& offsetHost,
             DBuffer& otherDeviceBuffer,
             DataSpace<T_dim> const& offsetDevice,
-            GridLayout<T_dim> const size,
-            bool sizeOnDevice = false);
+            GridLayout<T_dim> const size);
 
         /**
          * Returns the internal data buffer on host side

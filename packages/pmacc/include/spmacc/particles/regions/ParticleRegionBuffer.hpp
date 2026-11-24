@@ -51,7 +51,7 @@ namespace pmacc::spearhed
         // HDBuffer to the current SoA
         auto create(size_t capacity)
         {
-            buffer = pmacc::HostDeviceBuffer<ParticleRegionType, DIM1>(pmacc::DataSpace<DIM1>(capacity), false);
+            buffer = pmacc::HostDeviceBuffer<ParticleRegionType, DIM1>(pmacc::DataSpace<DIM1>(capacity));
             size = 0;
             ++topologyVersion;
         }

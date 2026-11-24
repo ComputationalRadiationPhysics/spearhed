@@ -38,10 +38,14 @@
 #include "pmacc/particles/memory/dataTypes/SuperCell.hpp"
 #include "pmacc/particles/memory/frames/Frame.hpp"
 #include "pmacc/traits/GetUniqueTypeId.hpp"
+#include "pmacc/traits/NumberOfExchanges.hpp"
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 
 namespace pmacc
 {
@@ -155,6 +159,9 @@ namespace pmacc
             superCells = std::make_unique<GridBuffer<SuperCellType, DIM>>(superCellsCount);
         }
 
+        ParticlesBuffer(ParticlesBuffer&&) = delete;
+        ParticlesBuffer& operator=(ParticlesBuffer&&) = delete;
+
         /** Lazily initialize host and device supercell storage, returning a sender.
          *
          * This only zeroes storage; it does not traverse or delete live particle frames.
@@ -186,16 +193,29 @@ namespace pmacc
         void addExchange(Mask receive, size_t usedMemory, uint32_t communicationTag)
         {
             size_t numFrameTypeBorders = usedMemory / SizeOfOneBorderElement;
+            if(numFrameTypeBorders > static_cast<size_t>(std::numeric_limits<vint_t>::max()))
+                throw std::runtime_error(
+                    "particle exchange buffer exceeds the range of the exchange counter and index types");
 
-            framesExchanges
-                ->addExchangeBuffer(receive, DataSpace<DIM1>(numFrameTypeBorders), communicationTag, true, false);
+            framesExchanges->addExchangeBuffer(receive, DataSpace<DIM1>(numFrameTypeBorders), communicationTag);
 
             exchangeMemoryIndexer->addExchangeBuffer(
                 receive,
                 DataSpace<DIM1>(numFrameTypeBorders),
-                exchangeMemoryIndexerTag,
-                true,
-                false);
+                exchangeMemoryIndexerTag);
+
+            /* Only send directions push data from a kernel, so only they need device counters.
+             * addExchangeBuffer() skips empty buffers, hence the zero check.
+             */
+            if(numFrameTypeBorders != 0u)
+            {
+                Mask const send = receive.getMirroredMask();
+                for(uint32_t ex = 1u; ex < traits::NumberOfExchanges<DIM>::value; ++ex)
+                {
+                    if(send.isSet(ex))
+                        sendCounters[ex].emplace();
+                }
+            }
         }
 
         /**
@@ -243,16 +263,21 @@ namespace pmacc
             return framesExchanges->hasReceiveExchange(ex);
         }
 
-        StackExchangeBuffer<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM> getSendExchangeStack(uint32_t ex)
+        /** Borrow the send view of one direction; the counter block is owned by this buffer. */
+        SendExchangeStack<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM> getSendExchangeStack(uint32_t ex)
         {
-            return StackExchangeBuffer<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM>(
+            PMACC_ASSERT(ex < traits::NumberOfExchanges<DIM>::value);
+            PMACC_ASSERT_MSG(sendCounters[ex].has_value(), "no send exchange counters for this direction");
+            return SendExchangeStack<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM>(
                 framesExchanges->getSendExchange(ex),
-                exchangeMemoryIndexer->getSendExchange(ex));
+                exchangeMemoryIndexer->getSendExchange(ex),
+                *sendCounters[ex]);
         }
 
-        StackExchangeBuffer<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM> getReceiveExchangeStack(uint32_t ex)
+        /** Borrow the receive view of one direction. */
+        ReceiveExchangeStack<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM> getReceiveExchangeStack(uint32_t ex)
         {
-            return StackExchangeBuffer<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM>(
+            return ReceiveExchangeStack<FrameTypeBorder, BorderFrameIndex, DIM - 1, DIM>(
                 framesExchanges->getReceiveExchange(ex),
                 exchangeMemoryIndexer->getReceiveExchange(ex));
         }
@@ -340,6 +365,9 @@ namespace pmacc
         std::unique_ptr<GridBuffer<SuperCellType, DIM>> superCells;
         /*GridBuffer for hold borderFrames, we need a own buffer to create first exchanges without core memory*/
         std::unique_ptr<GridBuffer<FrameType, DIM1, FrameTypeBorder, DIM>> framesExchanges;
+
+        /* device counters of the send directions, indexed by exchange type */
+        std::array<std::optional<ExchangeCounters>, traits::NumberOfExchanges<DIM>::value> sendCounters;
 
         DataSpace<DIM> superCellSize;
         DataSpace<DIM> gridSize;

@@ -21,53 +21,62 @@
 
 #pragma once
 
+#include "pmacc/Environment.hpp"
 #include "pmacc/assert.hpp"
 #include "pmacc/memory/buffers/Exchange.hpp"
-#include "pmacc/memory/buffers/size.hpp"
+#include "pmacc/particles/frame_types.hpp"
 #include "pmacc/particles/memory/boxes/ExchangePopDataBox.hpp"
 #include "pmacc/particles/memory/boxes/ExchangePushDataBox.hpp"
+#include "pmacc/particles/memory/buffers/ExchangeCounters.hpp"
 
+#include <cstdint>
+#include <limits>
 #include <utility>
 
 #include <caravan/alpaka.hpp>
 
 namespace pmacc
 {
-    /**
-     * Can be used for creating several DataBox types from an Exchange.
-     *
-     * @tparam FRAME frame datatype
-     */
-    template<class FRAME, class FRAMEINDEX, unsigned DIM, unsigned T_CommDim = DIM1>
-    class StackExchangeBuffer
+    namespace detail
     {
-    public:
-        /**
-         * Create a stack from any ExchangeBuffer<FRAME,DIM>.
-         *
-         * If the stack's internal GridBuffer has no sizeOnDevice, no device querys are allowed.
-         *
-         * @param stack Exchange
-         * @param stackIndexer Exchange for the index data
-         */
-        StackExchangeBuffer(
-            Exchange<FRAME, DIM1, T_CommDim>& stack,
-            Exchange<FRAMEINDEX, DIM1, T_CommDim>& stackIndexer)
-            : stack(stack)
-            , stackIndexer(stackIndexer)
+        //! logical size of the buffer the MPI transfers work on
+        template<typename T_Exchange>
+        size_t transportSize(T_Exchange& exchange)
         {
+            if(::pmacc::Environment<>::get().isMpiDirectEnabled())
+                return exchange.getDeviceBuffer().size();
+            return exchange.getHostBuffer().size();
         }
 
-        /**
-         * Returns a PopDataBox for the internal HostBuffer.
-         *
-         * @return PopDataBox for host buffer
-         */
-        ExchangePopDataBox<vint_t, FRAME, DIM> getHostExchangePopDataBox()
+        //! capacity of the buffer the MPI transfers work on
+        template<typename T_Exchange>
+        size_t transportCapacity(T_Exchange& exchange)
         {
-            return ExchangePopDataBox<vint_t, FRAME, DIM>(
-                stack.getHostBuffer().getDataBox(),
-                stackIndexer.getHostBuffer().getDataBox());
+            if(::pmacc::Environment<>::get().isMpiDirectEnabled())
+                return exchange.getDeviceBuffer().capacityND().productOfComponents();
+            return exchange.getHostBuffer().capacityND().productOfComponents();
+        }
+    } // namespace detail
+
+    /** Send view of a (border frame, exchange index) pair.
+     *
+     * Borrows the two exchanges and the persistent counter block of one send direction;
+     * the owning ParticlesBuffer must outlive this view. The counter block is the only
+     * carrier of the pack result: reset() hands it to the packing kernel, publish() copies
+     * it back and stamps the transport lengths of both exchange buffers.
+     */
+    template<class FRAME, class FRAMEINDEX, unsigned DIM, unsigned T_CommDim = DIM>
+    class SendExchangeStack
+    {
+    public:
+        SendExchangeStack(
+            Exchange<FRAME, DIM1, T_CommDim>& stack,
+            Exchange<FRAMEINDEX, DIM1, T_CommDim>& stackIndexer,
+            ExchangeCounters& counters)
+            : stack(stack)
+            , stackIndexer(stackIndexer)
+            , counters(counters)
+        {
         }
 
         /**
@@ -77,15 +86,81 @@ namespace pmacc
          */
         ExchangePushDataBox<vint_t, FRAME, DIM> getDeviceExchangePushDataBox()
         {
-            PMACC_ASSERT(stack.getDeviceBuffer().hasCurrentSizeOnDevice() == true);
-            PMACC_ASSERT(stackIndexer.getDeviceBuffer().hasCurrentSizeOnDevice() == true);
+            auto const maxSize = stack.getDeviceBuffer().capacityND().productOfComponents();
+            PMACC_ASSERT(maxSize <= static_cast<size_t>(std::numeric_limits<vint_t>::max()));
             return ExchangePushDataBox<vint_t, FRAME, DIM>(
                 stack.getDeviceBuffer().data(),
-                (vint_t*) alpaka::onHost::data(stack.getDeviceBuffer().sizeDeviceSideBuffer()),
-                stack.getDeviceBuffer().capacityND().productOfComponents(),
+                counters.deviceData(ExchangeCounter::payload),
+                static_cast<vint_t>(maxSize),
                 PushDataBox<vint_t, FRAMEINDEX>(
                     stackIndexer.getDeviceBuffer().data(),
-                    (vint_t*) alpaka::onHost::data(stackIndexer.getDeviceBuffer().sizeDeviceSideBuffer())));
+                    counters.deviceData(ExchangeCounter::indexEntries)));
+        }
+
+        /** Lazily zero both device counters; the returned sender retains the allocation. */
+        [[nodiscard]] auto reset()
+        {
+            return counters.reset();
+        }
+
+        /** Lazily publish both counters and stamp them as the transport lengths.
+         *
+         * The exchanges are owned by the ParticlesBuffer and outlive the operation; this
+         * view is a temporary and is never captured.
+         */
+        [[nodiscard]] auto publish()
+        {
+            auto* payloadBuffer = &stack.getDeviceBuffer();
+            auto* indexBuffer = &stackIndexer.getDeviceBuffer();
+            auto* counterBlock = &counters;
+            return counters.publish()
+                   | caravan::then(
+                       [payloadBuffer, indexBuffer, counterBlock]
+                       {
+                           payloadBuffer->setSizeHostSide(counterBlock->hostValue(ExchangeCounter::payload));
+                           indexBuffer->setSizeHostSide(counterBlock->hostValue(ExchangeCounter::indexEntries));
+                       });
+        }
+
+        //! number of border frames produced by the last completed pack kernel
+        size_t payloadCount() const
+        {
+            return counters.hostValue(ExchangeCounter::payload);
+        }
+
+        //! number of exchange index entries produced by the last completed pack kernel
+        size_t indexCount() const
+        {
+            return counters.hostValue(ExchangeCounter::indexEntries);
+        }
+
+        //! maximum number of border frames one chunk can carry
+        size_t maxPayloadCount()
+        {
+            return detail::transportCapacity(stack);
+        }
+
+    private:
+        Exchange<FRAME, DIM1, T_CommDim>& stack;
+        Exchange<FRAMEINDEX, DIM1, T_CommDim>& stackIndexer;
+        ExchangeCounters& counters;
+    };
+
+    /** Receive view of a (border frame, exchange index) pair.
+     *
+     * Borrows the two exchanges; the owning ParticlesBuffer must outlive this view. The
+     * received lengths live in the exchanges' logical sizes, set from the MPI metadata.
+     */
+    template<class FRAME, class FRAMEINDEX, unsigned DIM, unsigned T_CommDim = DIM>
+    class ReceiveExchangeStack
+    {
+    public:
+        ReceiveExchangeStack(
+            Exchange<FRAME, DIM1, T_CommDim>& stack,
+            Exchange<FRAMEINDEX, DIM1, T_CommDim>& stackIndexer)
+            : stack(stack)
+            , stackIndexer(stackIndexer)
+        {
         }
 
         /**
@@ -100,78 +175,25 @@ namespace pmacc
                 stackIndexer.getDeviceBuffer().getDataBox());
         }
 
-        /** Reset host-side exchange metadata now; return a sender publishing the zero sizes. */
-        [[nodiscard]] auto reset()
+        //! number of received border frames
+        size_t payloadCount()
         {
-            stack.getDeviceBuffer().setSizeHostSide(0u);
-            stackIndexer.getDeviceBuffer().setSizeHostSide(0u);
-            auto stackSize = pmacc::size(
-                stack.getDeviceBuffer().sizeOnDeviceBuffer(),
-                stack.getDeviceBuffer().sizeHostSideBuffer());
-            auto indexSize = pmacc::size(
-                stackIndexer.getDeviceBuffer().sizeOnDeviceBuffer(),
-                stackIndexer.getDeviceBuffer().sizeHostSideBuffer());
-            return std::move(stackSize) | caravan::sequence(std::move(indexSize));
+            return detail::transportSize(stack);
         }
 
-        /** Return a sender copying the device-side exchange sizes to the host. */
-        [[nodiscard]] auto publishDeviceSizes()
+        //! number of received exchange index entries
+        size_t indexCount()
         {
-            auto stackSize = pmacc::size(
-                stack.getDeviceBuffer().sizeHostSideBuffer(),
-                stack.getDeviceBuffer().sizeOnDeviceBuffer());
-            auto indexSize = pmacc::size(
-                stackIndexer.getDeviceBuffer().sizeHostSideBuffer(),
-                stackIndexer.getDeviceBuffer().sizeOnDeviceBuffer());
-            return std::move(stackSize) | caravan::sequence(std::move(indexSize));
+            return detail::transportSize(stackIndexer);
         }
 
-        size_t getHostCurrentSize()
+        //! maximum number of border frames one chunk can carry
+        size_t maxPayloadCount()
         {
-            size_t result = 0u;
-            if(Environment<>::get().isMpiDirectEnabled())
-                result = stackIndexer.getDeviceBuffer().size();
-            else
-                result = stackIndexer.getHostBuffer().size();
-
-            return result;
-        }
-
-        size_t getDeviceCurrentSize()
-        {
-            return stackIndexer.getDeviceBuffer().size();
-        }
-
-        size_t getDeviceParticlesCurrentSize()
-        {
-            return stack.getDeviceBuffer().size();
-        }
-
-        size_t getHostParticlesCurrentSize()
-        {
-            if(Environment<>::get().isMpiDirectEnabled())
-                return stack.getDeviceBuffer().size();
-
-            return stack.getHostBuffer().size();
-        }
-
-        size_t getMaxParticlesCount()
-        {
-            size_t result = 0u;
-            if(Environment<>::get().isMpiDirectEnabled())
-                result = stack.getDeviceBuffer().capacityND().productOfComponents();
-            else
-                result = stack.getHostBuffer().capacityND().productOfComponents();
-
-            return result;
+            return detail::transportCapacity(stack);
         }
 
     private:
-        Exchange<FRAME, DIM1, T_CommDim>& getExchangeBuffer()
-        {
-            return stack;
-        }
-
         Exchange<FRAME, DIM1, T_CommDim>& stack;
         Exchange<FRAMEINDEX, DIM1, T_CommDim>& stackIndexer;
     };
