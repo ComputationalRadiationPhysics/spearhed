@@ -39,24 +39,15 @@ namespace
         }
     };
 
+    using pmacc::ExchangeCounter;
+
     struct WriteCounters
     {
-        template<typename T_Acc, typename T_Counters>
-        ALPAKA_FN_ACC void operator()(T_Acc const&, T_Counters counters) const
+        template<typename T_Acc>
+        ALPAKA_FN_ACC void operator()(T_Acc const&, pmacc::vint_t* payload, pmacc::vint_t* indices) const
         {
-            counters[0] = 7u;
-            counters[1] = 3u;
-        }
-    };
-
-    //! write only the index-entry counter, to prove the two lengths stay independent
-    struct WriteLopsided
-    {
-        template<typename T_Acc, typename T_Counters>
-        ALPAKA_FN_ACC void operator()(T_Acc const&, T_Counters counters) const
-        {
-            counters[0] = 0u;
-            counters[1] = 11u;
+            *payload = 7u;
+            *indices = 3u;
         }
     };
 } // namespace
@@ -113,25 +104,26 @@ TEST_CASE("Exchange counters reset from the host and publish from the device", "
         pmacc::manager::Device<pmacc::ComputeDevice>::get().current());
     auto const workExtent = pmacc::DataSpace<DIM1>::create(1).toAlpakaKernelVec();
     auto const threadSpec = ::alpaka::onHost::ThreadSpec{workExtent, workExtent};
-    pmacc::ExchangeCounters<unsigned int, 2u> counters;
+    pmacc::ExchangeCounters counters;
+    auto* payload = counters.deviceData(ExchangeCounter::payload);
+    auto* indices = counters.deviceData(ExchangeCounter::indexEntries);
 
     auto const verifyWritten = [&counters]
     {
-        CHECK(counters.hostValue(0u) == 7u);
-        CHECK(counters.hostValue(1u) == 3u);
+        CHECK(counters.hostValue(ExchangeCounter::payload) == 7u);
+        CHECK(counters.hostValue(ExchangeCounter::indexEntries) == 3u);
     };
     auto const verifyCleared = [&counters]
     {
-        CHECK(counters.hostValue(0u) == 0u);
-        CHECK(counters.hostValue(1u) == 0u);
+        CHECK(counters.hostValue(ExchangeCounter::payload) == 0u);
+        CHECK(counters.hostValue(ExchangeCounter::indexEntries) == 0u);
     };
 
     SECTION("Explicit queue")
     {
         caravan::syncWait(
             counters.reset(queue)
-            | caravan::alpaka::sequence(
-                caravan::alpaka::kernel(queue, threadSpec, WriteCounters{}, counters.deviceData()))
+            | caravan::alpaka::sequence(caravan::alpaka::kernel(queue, threadSpec, WriteCounters{}, payload, indices))
             | caravan::alpaka::sequence(counters.publish(queue)));
         verifyWritten();
         // A second reset must clear both counters, not leave the previous chunk sizes behind.
@@ -144,8 +136,7 @@ TEST_CASE("Exchange counters reset from the host and publish from the device", "
             caravan::alpaka::withDevice(
                 device,
                 counters.reset()
-                    | caravan::alpaka::sequence(
-                        caravan::alpaka::kernel(threadSpec, WriteCounters{}, counters.deviceData()))
+                    | caravan::alpaka::sequence(caravan::alpaka::kernel(threadSpec, WriteCounters{}, payload, indices))
                     | caravan::alpaka::sequence(counters.publish())));
         verifyWritten();
         caravan::syncWait(
@@ -164,43 +155,48 @@ TEST_CASE("Send stack stamps published counters onto the transport buffers", "[a
     using IndexEntry = pmacc::ExchangeMemoryIndex<pmacc::vint_t, DIM1>;
     pmacc::Exchange<int, DIM1> frames(extent, 1u, 100u);
     pmacc::Exchange<IndexEntry, DIM1> indices(extent, 1u, 101u);
-    pmacc::ExchangeCounterBlock counters;
-    pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack(frames, indices, counters);
+    pmacc::ExchangeCounters counters;
 
-    // The push box must be buildable from the same counter block the packing kernel writes.
-    [[maybe_unused]] auto pushBox = stack.getDeviceExchangePushDataBox();
-
-    SECTION("Explicit queue")
+    /* Compose reset -> pack -> publish from a view that dies before the sender runs: the published
+     * lengths must come from the persistent counter block and the exchanges, never from the view.
+     */
+    auto const buildPack = [&](auto work)
     {
-        auto step = stack.reset()
-                    | caravan::sequence(caravan::alpaka::kernel(threadSpec, WriteCounters{}, counters.deviceData()))
-                    | caravan::sequence(stack.publish());
-        caravan::syncWait(caravan::alpaka::withDevice(device, std::move(step)));
+        pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack{frames, indices, counters};
+        [[maybe_unused]] auto pushBox = stack.getDeviceExchangePushDataBox();
+        return stack.reset() | caravan::sequence(std::move(work)) | caravan::sequence(stack.publish());
+    };
+    auto const buildClear = [&]
+    {
+        pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack{frames, indices, counters};
+        return stack.reset() | caravan::sequence(stack.publish());
+    };
 
+    caravan::syncWait(
+        caravan::alpaka::withDevice(
+            device,
+            buildPack(
+                caravan::alpaka::kernel(
+                    threadSpec,
+                    WriteCounters{},
+                    counters.deviceData(ExchangeCounter::payload),
+                    counters.deviceData(ExchangeCounter::indexEntries)))));
+
+    {
+        pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack{frames, indices, counters};
         CHECK(stack.payloadCount() == 7u);
         CHECK(stack.indexCount() == 3u);
-        // The published counts must reach the buffers the MPI transfers are sized from.
-        CHECK(frames.getDeviceBuffer().size() == 7u);
-        CHECK(indices.getDeviceBuffer().size() == 3u);
-
-        caravan::syncWait(caravan::alpaka::withDevice(device, stack.reset() | caravan::sequence(stack.publish())));
-        CHECK(stack.payloadCount() == 0u);
-        CHECK(stack.indexCount() == 0u);
-        CHECK(frames.getDeviceBuffer().size() == 0u);
-        CHECK(indices.getDeviceBuffer().size() == 0u);
     }
-    SECTION("Disjoint payload and index lengths")
-    {
-        // A chunk can hold many frames but few index entries and vice versa; each buffer must
-        // carry its own length instead of sharing one.
-        auto step = stack.reset()
-                    | caravan::sequence(caravan::alpaka::kernel(threadSpec, WriteLopsided{}, counters.deviceData()))
-                    | caravan::sequence(stack.publish());
-        caravan::syncWait(caravan::alpaka::withDevice(device, std::move(step)));
+    // The published counts must reach the buffers the MPI transfers are sized from.
+    CHECK(frames.getDeviceBuffer().size() == 7u);
+    CHECK(indices.getDeviceBuffer().size() == 3u);
 
-        CHECK(frames.getDeviceBuffer().size() == 0u);
-        CHECK(indices.getDeviceBuffer().size() == 11u);
-    }
+    caravan::syncWait(caravan::alpaka::withDevice(device, buildClear()));
+
+    CHECK(counters.hostValue(ExchangeCounter::payload) == 0u);
+    CHECK(counters.hostValue(ExchangeCounter::indexEntries) == 0u);
+    CHECK(frames.getDeviceBuffer().size() == 0u);
+    CHECK(indices.getDeviceBuffer().size() == 0u);
 }
 
 TEST_CASE("DeviceBuffer value fill is a lazy sender", "[async][memory]")

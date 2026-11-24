@@ -193,13 +193,14 @@ namespace pmacc
         void addExchange(Mask receive, size_t usedMemory, uint32_t communicationTag)
         {
             size_t const numFrameTypeBorders = usedMemory / SizeOfOneBorderElement;
-            /* The extent feeds both the buffer allocation and the atomic counters, which use the
-             * narrower index type.
+            /* The frame count sizes the exchange buffers and is written by the atomic counters;
+             * both use narrower index types than the size_t byte budget.
              */
-            if(!std::in_range<MemIdxType>(numFrameTypeBorders) || !std::in_range<vint_t>(numFrameTypeBorders))
+            using ExtentType = typename DataSpace<DIM1>::BaseType::type;
+            if(!std::in_range<ExtentType>(numFrameTypeBorders) || !std::in_range<vint_t>(numFrameTypeBorders))
                 throw std::runtime_error(
                     "particle exchange buffer exceeds the range of the exchange extent and counter types");
-            DataSpace<DIM1> const frameTypeBorders{static_cast<MemIdxType>(numFrameTypeBorders)};
+            DataSpace<DIM1> const frameTypeBorders{static_cast<ExtentType>(numFrameTypeBorders)};
 
             framesExchanges->addExchangeBuffer(receive, frameTypeBorders, communicationTag);
 
