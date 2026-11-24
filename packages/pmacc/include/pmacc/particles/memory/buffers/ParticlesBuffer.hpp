@@ -42,10 +42,10 @@
 
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace pmacc
 {
@@ -192,17 +192,18 @@ namespace pmacc
          */
         void addExchange(Mask receive, size_t usedMemory, uint32_t communicationTag)
         {
-            size_t numFrameTypeBorders = usedMemory / SizeOfOneBorderElement;
-            if(numFrameTypeBorders > static_cast<size_t>(std::numeric_limits<vint_t>::max()))
+            size_t const numFrameTypeBorders = usedMemory / SizeOfOneBorderElement;
+            /* The extent feeds both the buffer allocation and the atomic counters, which use the
+             * narrower index type.
+             */
+            if(!std::in_range<MemIdxType>(numFrameTypeBorders) || !std::in_range<vint_t>(numFrameTypeBorders))
                 throw std::runtime_error(
-                    "particle exchange buffer exceeds the range of the exchange counter and index types");
+                    "particle exchange buffer exceeds the range of the exchange extent and counter types");
+            DataSpace<DIM1> const frameTypeBorders{static_cast<MemIdxType>(numFrameTypeBorders)};
 
-            framesExchanges->addExchangeBuffer(receive, DataSpace<DIM1>(numFrameTypeBorders), communicationTag);
+            framesExchanges->addExchangeBuffer(receive, frameTypeBorders, communicationTag);
 
-            exchangeMemoryIndexer->addExchangeBuffer(
-                receive,
-                DataSpace<DIM1>(numFrameTypeBorders),
-                exchangeMemoryIndexerTag);
+            exchangeMemoryIndexer->addExchangeBuffer(receive, frameTypeBorders, exchangeMemoryIndexerTag);
 
             /* Only send directions push data from a kernel, so only they need device counters.
              * addExchangeBuffer() skips empty buffers, hence the zero check.

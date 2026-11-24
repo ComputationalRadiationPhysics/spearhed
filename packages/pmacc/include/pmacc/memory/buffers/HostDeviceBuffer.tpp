@@ -56,8 +56,8 @@ namespace pmacc
             return extent;
         }
 
-        template<uint32_t T_dim, typename T_Destination, typename T_Source, typename T_UpdateSize>
-        auto copyBuffer(T_Destination& destinationBuffer, T_Source& sourceBuffer, T_UpdateSize updateSize)
+        template<uint32_t T_dim, typename T_Destination, typename T_Source>
+        auto copyBuffer(T_Destination& destinationBuffer, T_Source& sourceBuffer)
         {
             auto destination = destinationBuffer.getOwnedAlpakaView();
             auto source = sourceBuffer.getOwnedAlpakaView();
@@ -71,12 +71,10 @@ namespace pmacc
                  destinationSize = std::move(destinationSize),
                  sourceSize = std::move(sourceSize),
                  capacity,
-                 contiguous,
-                 updateSize = std::move(updateSize)](auto& nativeQueue) mutable
+                 contiguous](auto& nativeQueue) mutable
                 {
                     auto const size = *::alpaka::onHost::data(sourceSize);
                     *::alpaka::onHost::data(destinationSize) = size;
-                    updateSize(nativeQueue, destinationSize);
                     if(contiguous)
                     {
                         auto const extent = MemSpace<DIM1>{size}.toAlpakaMemVec();
@@ -136,13 +134,13 @@ namespace pmacc
     template<typename T_Type, unsigned T_dim>
     auto HostDeviceBuffer<T_Type, T_dim>::hostToDevice()
     {
-        return detail::copyBuffer<T_dim>(*deviceBuffer, *hostBuffer, [](auto&, auto const&) {});
+        return detail::copyBuffer<T_dim>(*deviceBuffer, *hostBuffer);
     }
 
     template<typename T_Type, unsigned T_dim>
     auto HostDeviceBuffer<T_Type, T_dim>::deviceToHost()
     {
-        return detail::copyBuffer<T_dim>(*hostBuffer, *deviceBuffer, [](auto&, auto const&) {});
+        return detail::copyBuffer<T_dim>(*hostBuffer, *deviceBuffer);
     }
 
 
