@@ -61,22 +61,17 @@ namespace
 
     struct MockStack
     {
-        size_t getMaxParticlesCount() const
+        size_t maxPayloadCount() const
         {
             return 2u;
         }
 
-        size_t getDeviceParticlesCurrentSize() const
+        size_t payloadCount() const
         {
             return *size;
         }
 
-        size_t getHostParticlesCurrentSize() const
-        {
-            return *size;
-        }
-
-        size_t getHostCurrentSize() const
+        size_t indexCount() const
         {
             return *size;
         }

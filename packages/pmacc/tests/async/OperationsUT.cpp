@@ -8,7 +8,7 @@
 #include <pmacc/memory/buffers/DeviceBuffer.hpp>
 #include <pmacc/memory/buffers/HostBuffer.hpp>
 #include <pmacc/memory/buffers/HostDeviceBuffer.hpp>
-#include <pmacc/memory/buffers/size.hpp>
+#include <pmacc/particles/memory/buffers/ExchangeCounters.hpp>
 #include <pmacc/particles/memory/buffers/StackExchangeBuffer.hpp>
 
 #include <alpaka/alpaka.hpp>
@@ -38,14 +38,18 @@ namespace
             ++values[0];
         }
     };
-} // namespace
 
-namespace
-{
-    [[maybe_unused]] auto compileParticleStackSizes(pmacc::StackExchangeBuffer<int, int, DIM1>& stack)
+    using pmacc::ExchangeCounter;
+
+    struct WriteCounters
     {
-        return stack.reset() | caravan::sequence(stack.publishDeviceSizes());
-    }
+        template<typename T_Acc>
+        ALPAKA_FN_ACC void operator()(T_Acc const&, pmacc::vint_t* payload, pmacc::vint_t* indices) const
+        {
+            *payload = 7u;
+            *indices = 3u;
+        }
+    };
 } // namespace
 
 TEST_CASE("PMacc explicitly composes and owns a local accelerator step", "[async][memory]")
@@ -58,7 +62,7 @@ TEST_CASE("PMacc explicitly composes and owns a local accelerator step", "[async
     auto const threadSpec = ::alpaka::onHost::ThreadSpec{workExtent, workExtent};
 
     auto input = std::make_unique<pmacc::HostBuffer<int, DIM1>>(one);
-    auto device = std::make_unique<pmacc::DeviceBuffer<int, DIM1>>(one, true);
+    auto device = std::make_unique<pmacc::DeviceBuffer<int, DIM1>>(one);
     pmacc::HostBuffer<int, DIM1> output(one);
     input->data()[0] = 41;
 
@@ -71,7 +75,6 @@ TEST_CASE("PMacc explicitly composes and owns a local accelerator step", "[async
                         threadSpec,
                         Increment{},
                         caravan::retain(device->data(), device->getOwnedAlpakaView())))
-                | caravan::sequence(pmacc::size(queue, device->sizeOnDeviceBuffer(), device->sizeHostSideBuffer()))
                 | caravan::sequence(
                     caravan::alpaka::copy(queue, output.getOwnedAlpakaView(), device->getOwnedAlpakaView(), extent));
 
@@ -94,33 +97,106 @@ TEST_CASE("PMacc explicitly composes and owns a local accelerator step", "[async
     CHECK(continued);
 }
 
-TEST_CASE("PMacc size copies synchronize buffer size storage", "[async][memory]")
+TEST_CASE("Exchange counters reset from the host and publish from the device", "[async][memory]")
 {
     auto& device = pmacc::Environment<>::get().DeviceContext();
     pmacc::ComputeDeviceQueue queue = caravan::alpaka::detail::makeQueue<pmacc::ComputeDeviceQueue>(
         pmacc::manager::Device<pmacc::ComputeDevice>::get().current());
-    pmacc::DeviceBuffer<int, DIM1> buffer(pmacc::MemSpace<DIM1>{128u}, true);
-    pmacc::HostBuffer<int, DIM1> output(pmacc::MemSpace<DIM1>{128u});
-    buffer.setSizeHostSide(123u);
-    output.setSizeHostSide(0u);
+    auto const workExtent = pmacc::DataSpace<DIM1>::create(1).toAlpakaKernelVec();
+    auto const threadSpec = ::alpaka::onHost::ThreadSpec{workExtent, workExtent};
+    pmacc::ExchangeCounters counters;
+    auto* payload = counters.deviceData(ExchangeCounter::payload);
+    auto* indices = counters.deviceData(ExchangeCounter::indexEntries);
+
+    auto const verifyWritten = [&counters]
+    {
+        CHECK(counters.hostValue(ExchangeCounter::payload) == 7u);
+        CHECK(counters.hostValue(ExchangeCounter::indexEntries) == 3u);
+    };
+    auto const verifyCleared = [&counters]
+    {
+        CHECK(counters.hostValue(ExchangeCounter::payload) == 0u);
+        CHECK(counters.hostValue(ExchangeCounter::indexEntries) == 0u);
+    };
 
     SECTION("Explicit queue")
     {
         caravan::syncWait(
-            pmacc::size(queue, buffer.sizeOnDeviceBuffer(), buffer.sizeHostSideBuffer())
-            | caravan::alpaka::sequence(
-                pmacc::size(queue, output.getOwnedSizeHostBuffer(), buffer.sizeOnDeviceBuffer())));
+            counters.reset(queue)
+            | caravan::alpaka::sequence(caravan::alpaka::kernel(queue, threadSpec, WriteCounters{}, payload, indices))
+            | caravan::alpaka::sequence(counters.publish(queue)));
+        verifyWritten();
+        // A second reset must clear both counters, not leave the previous chunk sizes behind.
+        caravan::syncWait(counters.reset(queue) | caravan::alpaka::sequence(counters.publish(queue)));
+        verifyCleared();
     }
     SECTION("Managed queue")
     {
         caravan::syncWait(
             caravan::alpaka::withDevice(
                 device,
-                pmacc::size(buffer.sizeOnDeviceBuffer(), buffer.sizeHostSideBuffer())
-                    | caravan::alpaka::sequence(
-                        pmacc::size(output.getOwnedSizeHostBuffer(), buffer.sizeOnDeviceBuffer()))));
+                counters.reset()
+                    | caravan::alpaka::sequence(caravan::alpaka::kernel(threadSpec, WriteCounters{}, payload, indices))
+                    | caravan::alpaka::sequence(counters.publish())));
+        verifyWritten();
+        caravan::syncWait(
+            caravan::alpaka::withDevice(device, counters.reset() | caravan::alpaka::sequence(counters.publish())));
+        verifyCleared();
     }
-    CHECK(output.size() == 123u);
+}
+
+TEST_CASE("Send stack stamps published counters onto the transport buffers", "[async][memory]")
+{
+    auto& device = pmacc::Environment<>::get().DeviceContext();
+    auto const workExtent = pmacc::DataSpace<DIM1>::create(1).toAlpakaKernelVec();
+    auto const threadSpec = ::alpaka::onHost::ThreadSpec{workExtent, workExtent};
+    auto const extent = pmacc::DataSpace<DIM1>::create(16u);
+
+    using IndexEntry = pmacc::ExchangeMemoryIndex<pmacc::vint_t, DIM1>;
+    pmacc::Exchange<int, DIM1> frames(extent, 1u, 100u);
+    pmacc::Exchange<IndexEntry, DIM1> indices(extent, 1u, 101u);
+    pmacc::ExchangeCounters counters;
+
+    /* Compose reset -> pack -> publish from a view that dies before the sender runs: the published
+     * lengths must come from the persistent counter block and the exchanges, never from the view.
+     */
+    auto const buildPack = [&](auto work)
+    {
+        pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack{frames, indices, counters};
+        [[maybe_unused]] auto pushBox = stack.getDeviceExchangePushDataBox();
+        return stack.reset() | caravan::sequence(std::move(work)) | caravan::sequence(stack.publish());
+    };
+    auto const buildClear = [&]
+    {
+        pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack{frames, indices, counters};
+        return stack.reset() | caravan::sequence(stack.publish());
+    };
+
+    caravan::syncWait(
+        caravan::alpaka::withDevice(
+            device,
+            buildPack(
+                caravan::alpaka::kernel(
+                    threadSpec,
+                    WriteCounters{},
+                    counters.deviceData(ExchangeCounter::payload),
+                    counters.deviceData(ExchangeCounter::indexEntries)))));
+
+    {
+        pmacc::SendExchangeStack<int, IndexEntry, DIM1> stack{frames, indices, counters};
+        CHECK(stack.payloadCount() == 7u);
+        CHECK(stack.indexCount() == 3u);
+    }
+    // The published counts must reach the buffers the MPI transfers are sized from.
+    CHECK(frames.getDeviceBuffer().size() == 7u);
+    CHECK(indices.getDeviceBuffer().size() == 3u);
+
+    caravan::syncWait(caravan::alpaka::withDevice(device, buildClear()));
+
+    CHECK(counters.hostValue(ExchangeCounter::payload) == 0u);
+    CHECK(counters.hostValue(ExchangeCounter::indexEntries) == 0u);
+    CHECK(frames.getDeviceBuffer().size() == 0u);
+    CHECK(indices.getDeviceBuffer().size() == 0u);
 }
 
 TEST_CASE("DeviceBuffer value fill is a lazy sender", "[async][memory]")
@@ -170,21 +246,13 @@ TEST_CASE("Device reduction returns a lazy sender", "[async][reduce]")
 TEST_CASE("Host-device buffer queue overloads return lazy copies", "[async][memory]")
 {
     auto& device = pmacc::Environment<>::get().DeviceContext();
-    pmacc::HostDeviceBuffer<int, DIM1> buffer(pmacc::MemSpace<DIM1>{2u}, true);
+    pmacc::HostDeviceBuffer<int, DIM1> buffer(pmacc::MemSpace<DIM1>{2u});
     buffer.getHostBuffer().data()[0] = 41;
     buffer.getHostBuffer().data()[1] = 99;
     buffer.getHostBuffer().setSizeHostSide(1u);
 
     caravan::ControlContext context;
     context.wait(context.spawn(caravan::alpaka::withDevice(device, buffer.hostToDevice())));
-
-    buffer.getDeviceBuffer().setSizeHostSide(0u);
-    context.wait(context.spawn(
-        caravan::alpaka::withDevice(
-            device,
-            pmacc::size(
-                buffer.getDeviceBuffer().sizeHostSideBuffer(),
-                buffer.getDeviceBuffer().sizeOnDeviceBuffer()))));
     CHECK(buffer.getDeviceBuffer().size() == 1u);
 
     buffer.getHostBuffer().data()[0] = 0;

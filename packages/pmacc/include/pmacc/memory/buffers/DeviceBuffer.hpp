@@ -99,23 +99,11 @@ namespace pmacc
             std::declval<T_Type*>(),
             std::declval<alpaka::Vec<MemIdxType, T_dim>>(),
             std::declval<alpaka::Vec<MemIdxType, T_dim>>()));
-        using CurrentSizeBufferDevice = decltype(alpaka::onHost::alloc<size_t>(
-            std::declval<ComputeDevice>(),
-            std::declval<alpaka::Vec<MemIdxType, 1u>>()));
-
-        void createSizeOnDeviceBuffers()
-        {
-            currentSizeBufferDevice.emplace(
-                alpaka::onHost::alloc<size_t>(
-                    manager::Device<ComputeDevice>::get().current(),
-                    MemSpace<DIM1>(1).toAlpakaMemVec()));
-        }
 
     public:
         using DataBoxType = typename Buffer<T_Type, T_dim>::DataBoxType;
         std::optional<BufferType> devBuffer;
         std::optional<ViewType> view;
-        std::optional<CurrentSizeBufferDevice> currentSizeBufferDevice;
 
         auto as1DBuffer()
         {
@@ -126,9 +114,12 @@ namespace pmacc
                 MemSpace<DIM1>(numElements).toAlpakaMemVec());
         }
 
+        /** 1D view onto the first @p numElements elements, up to and including the full logical size. */
         auto as1DBufferNElem(size_t const numElements)
         {
-            PMACC_ASSERT(numElements < this->size());
+            PMACC_ASSERT_MSG(
+                numElements <= this->size(),
+                "the requested view is larger than the current size of the buffer");
             return alpaka::makeView(
                 *devBuffer,
                 alpaka::onHost::data(*view),
@@ -222,13 +213,13 @@ namespace pmacc
 
         /** Allocate uninitialized data accessible from the device.
          *
+         * The logical element count lives on the host only
+         *
          * @param size extent for each dimension (in elements)
-         * @param sizeOnDevice allocate device-side size storage; its value must be initialized through an explicit
-         *                      queue operation before device use
          *
          * @attention offset + size must be less or equal to the size of the source buffer
          */
-        DeviceBuffer(MemSpace<T_dim> const& size, bool sizeOnDevice = false)
+        DeviceBuffer(MemSpace<T_dim> const& size)
             : Buffer<T_Type, T_dim>(size)
             , devBuffer(
                   alpaka::onHost::alloc<T_Type>(
@@ -246,8 +237,6 @@ namespace pmacc
                     size.toAlpakaMemVec(),
                     pitchInBytes.toAlpakaMemVec()));
 
-            if(sizeOnDevice)
-                createSizeOnDeviceBuffers();
             this->isMemoryContiguous = true;
         }
 
@@ -256,22 +245,14 @@ namespace pmacc
          * @param source buffer to create the view on
          * @param size extent for each dimension (in elements)
          * @param offset offset within the source (in elements)
-         * @param sizeOnDevice allocate device-side size storage; its value must be initialized through an explicit
-         *                      queue operation before device use
          *
          * @attention offset + size must be less or equal to the size of the source buffer
          */
-        DeviceBuffer(
-            DeviceBuffer<T_Type, T_dim>& source,
-            MemSpace<T_dim> size,
-            MemSpace<T_dim> offset,
-            bool sizeOnDevice = false)
+        DeviceBuffer(DeviceBuffer<T_Type, T_dim>& source, MemSpace<T_dim> size, MemSpace<T_dim> offset)
             : Buffer<T_Type, T_dim>(size)
             , devBuffer(source.devBuffer)
         {
             view.emplace(source.view->getSubView(offset.toAlpakaMemVec(), size.toAlpakaMemVec()));
-            if(sizeOnDevice)
-                createSizeOnDeviceBuffers();
             this->isMemoryContiguous = T_dim == DIM1;
         }
 
@@ -289,46 +270,10 @@ namespace pmacc
             return DataBoxType(PitchedBox<T_Type, T_dim>(alpaka::onHost::data(*view), pitchBytes));
         }
 
-        /** Show if current size is stored on device.
-         *
-         * @return return false if no size is stored on device, true otherwise
-         */
-        bool hasCurrentSizeOnDevice() const
-        {
-            return currentSizeBufferDevice.has_value();
-        }
-
-        /** get the device alpaka buffer with the current size
-         *
-         * @return device side current size buffer
-         */
-        CurrentSizeBufferDevice sizeOnDeviceBuffer()
-        {
-            if(!hasCurrentSizeOnDevice())
-            {
-                throw std::runtime_error("Buffer has no size on device!, currentSize is only stored on host side.");
-            }
-            return currentSizeBufferDevice.value();
-        }
-
-        /** get the host alpaka buffer with the current size
-         *
-         * @return host side current size buffer
-         */
-        typename Buffer<T_Type, T_dim>::CurrentSizeBufferHost sizeHostSideBuffer()
-        {
-            return this->currentSizeBufferHost;
-        }
-
-        /** Host-side cached size. Synchronize sizeOnDeviceBuffer() explicitly when required. */
+        /** Host-side cached size. */
         size_t size() override
         {
             return Buffer<T_Type, T_dim>::size();
-        }
-
-        auto sizeDeviceSideBuffer()
-        {
-            return currentSizeBufferDevice.value();
         }
 
         typename Buffer<T_Type, T_dim>::CPtr getCPtrCurrentSize() final
